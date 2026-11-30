@@ -1,6 +1,7 @@
 """Grounded OpenAI assistant for campus FAQs and route requests."""
 
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -51,52 +52,95 @@ class ChatProviderError(Exception):
     """Raised when the AI provider cannot return a valid response."""
 
 
+def _find_mentioned_locations(message, locations):
+    normalized = " ".join(message.casefold().split())
+    matches = []
+
+    for location in sorted(
+        locations,
+        key=lambda item: len(item["name"]),
+        reverse=True,
+    ):
+        name = " ".join(location["name"].casefold().split())
+        pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+        for match in pattern.finditer(normalized):
+            matches.append((match.start(), match.end(), location))
+
+    matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    selected = []
+    covered_through = -1
+    for start, end, location in matches:
+        if start >= covered_through:
+            selected.append((location, start, end))
+            covered_through = end
+
+    return selected
+
+
+def _has_whole_word(message, term):
+    return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", message) is not None
+
+
 def interpret_message_fallback(message, locations):
     """Provide a deterministic response when the AI provider is unavailable."""
     normalized = " ".join(message.lower().split())
-    location_names = [
-        location["name"] for location in locations
-    ]
-
     time_period = next(
         (period for period in TIME_PERIODS if period in normalized),
         None,
     )
+    mentioned_locations = _find_mentioned_locations(normalized, locations)
 
-    mentioned_locations = sorted(
-        (
-            location
-            for location in locations
-            if location["name"].lower() in normalized
-        ),
-        key=lambda location: normalized.find(location["name"].lower()),
-    )
-
-    route_request = (
-        bool(mentioned_locations)
-        or any(
-            phrase in normalized
-            for phrase in (
-                "directions",
-                "how do i get",
-                "get me",
-                "take me",
-            )
+    route_request = any(
+        phrase in normalized
+        for phrase in (
+            "directions",
+            "how do i get",
+            "how can i get",
+            "get me",
+            "take me",
+            "navigate",
+            "go from",
+            "go to",
         )
     )
     if route_request:
-        start = mentioned_locations[0]["name"] if len(mentioned_locations) > 0 else None
-        destination = (
-            mentioned_locations[1]["name"]
-            if len(mentioned_locations) > 1
-            else None
-        )
-        if len(mentioned_locations) == 1:
-            if normalized.startswith(("to ", "go to ", "get me to ", "take me to ")):
-                destination = mentioned_locations[0]["name"]
-                start = None
+        start = None
+        destination = None
+
+        if len(mentioned_locations) >= 2:
+            first, second = mentioned_locations[:2]
+            first_location = first[0]
+            second_location = second[0]
+
+            if (
+                re.search(r"\bfrom\b", normalized) is not None
+                and normalized.find("from") < normalized.find("to")
+            ):
+                start = first_location["name"]
+                destination = second_location["name"]
+            elif (
+                re.search(r"\bto\b", normalized) is not None
+                and normalized.find("to") < normalized.find("from")
+            ):
+                start = second_location["name"]
+                destination = first_location["name"]
             else:
-                start = mentioned_locations[0]["name"]
+                start = first_location["name"]
+                destination = second_location["name"]
+
+        elif len(mentioned_locations) == 1:
+            location, _, end = mentioned_locations[0]
+            location_name = location["name"]
+            prefix = normalized[:end]
+
+            if re.search(r"\bfrom\b", prefix):
+                start = location_name
+            elif re.search(r"\bto\b", normalized):
+                destination = location_name
+            elif _has_whole_word(normalized, "get me") or _has_whole_word(normalized, "take me"):
+                destination = location_name
+            else:
+                start = location_name
 
         return {
             "intent": "route",
@@ -104,7 +148,7 @@ def interpret_message_fallback(message, locations):
             "start": start,
             "destination": destination,
             "accessible": any(
-                term in normalized
+                _has_whole_word(normalized, term)
                 for term in ("accessible", "wheelchair", "ada")
             ),
             "timePeriod": time_period,
@@ -257,6 +301,21 @@ def interpret_message(message, locations, api_key, model):
                 or time_period not in TIME_PERIODS
             )
         )
+    ):
+        raise ChatProviderError
+
+    location_names = {
+        " ".join(location["name"].casefold().split())
+        for location in locations
+    }
+    if (
+        start is not None
+        and " ".join(start.casefold().split()) not in location_names
+    ):
+        raise ChatProviderError
+    if (
+        destination is not None
+        and " ".join(destination.casefold().split()) not in location_names
     ):
         raise ChatProviderError
 
